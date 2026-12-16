@@ -1,0 +1,631 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>指数之拳 · 重制版</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#07060b;
+    -webkit-tap-highlight-color:transparent;overscroll-behavior:none;touch-action:none}
+  canvas{display:block;width:100%;height:100%}
+  #hud{position:fixed;left:12px;top:12px;z-index:5;pointer-events:none;
+    font:13px/1.5 -apple-system,system-ui,"PingFang SC",sans-serif;color:#e9e3d6}
+  .card{background:rgba(9,8,13,.62);border:1px solid rgba(255,122,61,.3);
+    border-radius:10px;padding:8px 11px;backdrop-filter:blur(6px);margin-bottom:8px}
+  .tag{font-size:9px;letter-spacing:.2em;color:#ff9a5c;opacity:.9}
+  .big{font-size:22px;font-weight:700;color:#ffd9a0;line-height:1.2}
+  .sub{font-size:11px;opacity:.75}
+  .combo{color:#7be0a8;font-size:12px;min-height:15px}
+  #charge{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:5;
+    width:min(240px,58vw);height:5px;background:rgba(255,255,255,.12);border-radius:3px;overflow:hidden;pointer-events:none}
+  #charge i{display:block;height:100%;width:0%;background:linear-gradient(90deg,#ff7a3d,#ffe6b0);border-radius:3px}
+  #hint{position:fixed;left:50%;bottom:44px;transform:translateX(-50%);z-index:5;
+    font:12px -apple-system,system-ui,"PingFang SC",sans-serif;color:#cfc7b8;opacity:.7;pointer-events:none;text-align:center}
+  #stagefx{position:fixed;inset:0;pointer-events:none;z-index:4;opacity:0;transition:opacity .35s}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="hud">
+  <div class="card">
+    <div class="tag">指数之拳</div>
+    <div class="big" id="pow">×1</div>
+    <div class="sub" id="tier">街头</div>
+    <div class="combo" id="combo"></div>
+  </div>
+  <div class="card" style="padding:6px 11px">
+    <span class="sub">出拳 <b id="punches">0</b> · 破坏 <b id="score">0</b></span>
+  </div>
+</div>
+<div id="charge"><i></i></div>
+<div id="hint">按住蓄力 · 松手出拳</div>
+<script>
+(function(){
+'use strict';
+
+// ---------- 基础 ----------
+var cv = document.getElementById('cv');
+var ctx = cv.getContext('2d');
+var DPR = Math.min(window.devicePixelRatio || 1, 2);
+var W = 0, H = 0;
+
+function resize(){
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.floor(W * DPR); cv.height = Math.floor(H * DPR);
+  cv.style.width = W + 'px'; cv.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+}
+window.addEventListener('resize', resize);
+resize();
+
+function rnd(a, b){ return a + Math.random() * (b - a); }
+function clamp(v, a, b){ return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t){ return a + (b - a) * t; }
+
+// ---------- 音效（合成，无外部文件） ----------
+var AC = null;
+function audio(){
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){ return null; } }
+  if (AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function blip(freq, dur, type, vol, slide){
+  var ac = audio(); if (!ac) return;
+  var o = ac.createOscillator(), g = ac.createGain();
+  o.type = type || 'square';
+  o.frequency.setValueAtTime(freq, ac.currentTime);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), ac.currentTime + dur);
+  g.gain.setValueAtTime(vol || 0.08, ac.currentTime);
+  g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+  o.connect(g); g.connect(ac.destination);
+  o.start(); o.stop(ac.currentTime + dur + 0.02);
+}
+function boom(power){
+  var ac = audio(); if (!ac) return;
+  var dur = clamp(0.18 + power * 0.02, 0.18, 0.6);
+  var buf = ac.createBuffer(1, ac.sampleRate * dur, ac.sampleRate);
+  var d = buf.getChannelData(0);
+  for (var i = 0; i < d.length; i++) {
+    var t = i / d.length;
+    d[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, 2.2);
+  }
+  var src = ac.createBufferSource(); src.buffer = buf;
+  var g = ac.createGain(); g.gain.value = clamp(0.1 + power * 0.012, 0.1, 0.35);
+  var f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = clamp(900 - power * 20, 120, 900);
+  src.connect(f); f.connect(g); g.connect(ac.destination);
+  src.start();
+}
+
+// ---------- 世界 ----------
+var state = {
+  n: 0,              // 力量指数
+  punches: 0,
+  score: 0,
+  combo: 0,
+  comboTimer: 0,
+  charging: false,
+  charge: 0,
+  aimX: 0, aimY: 0,
+  camX: 0,
+  scale: 1,
+  shakeX: 0, shakeY: 0,
+  shake: 0,
+  flash: 0
+};
+
+var buildings = [];
+var debris = [];
+var rings = [];
+var sparks = [];
+var floats = [];   // 飘字
+
+var GROUND = 0;      // 地面世界坐标 y
+function groundY(){ return H * 0.82; }  // 地面屏幕位置
+
+// 世界缩放：力量越大，视野越广
+function worldScale(){
+  return clamp(1 / (1 + Math.max(0, state.n - 5) * 0.14), 0.12, 1);
+}
+function reach(){ return 260 + 90 * Math.pow(1.3, state.n) * (0.5 + 0.5 * state.charge); }
+function radius(){ return 34 * Math.pow(1.26, state.n) * (0.55 + 0.45 * state.charge); }
+
+// 生成建筑（世界坐标，x 向右）
+var nextX = 0;
+function spawnBuilding(){
+  var tier = Math.floor(state.n / 7);
+  var bw = rnd(90, 170) * (1 + tier * 0.5);
+  var bh = rnd(140, 320) * (1 + tier * 0.75);
+  var cols = 5, rows = 8;
+  var cells = [];
+  for (var r = 0; r < rows; r++) {
+    var row = [];
+    for (var c = 0; c < cols; c++) row.push(1);
+    cells.push(row);
+  }
+  buildings.push({
+    x: nextX, y: GROUND - bh, w: bw, h: bh,
+    cols: cols, rows: rows, cells: cells, alive: true,
+    hue: (state.n * 7 + buildings.length * 23) % 360
+  });
+  nextX += bw + rnd(26, 90);
+}
+
+function ensureWorld(){
+  var viewRight = state.camX + (W / worldScale()) * 1.6;
+  while (nextX < viewRight * 1.2) spawnBuilding();
+}
+
+function resetWorld(){
+  buildings.length = 0; debris.length = 0; rings.length = 0; sparks.length = 0;
+  nextX = 40;
+  state.camX = 0;
+  for (var i = 0; i < 26; i++) spawnBuilding();
+}
+
+// ---------- 破坏 ----------
+function destroyInCircle(wx, wy, rad, power){
+  var destroyed = 0;
+  var s = worldScale();
+  for (var i = buildings.length - 1; i >= 0; i--) {
+    var b = buildings[i];
+    if (!b.alive) continue;
+    // 圆与矩形粗测
+    var cx = clamp(wx, b.x, b.x + b.w);
+    var cy = clamp(wy, b.y, b.y + b.h);
+    if (Math.hypot(wx - cx, wy - cy) > rad) continue;
+
+    // 逐格判定
+    var cw = b.w / b.cols, ch = b.h / b.rows;
+    var hitCells = 0;
+    for (var r = 0; r < b.rows; r++) {
+      for (var c = 0; c < b.cols; c++) {
+        if (!b.cells[r][c]) continue;
+        var px = b.x + c * cw + cw / 2;
+        var py = b.y + r * ch + ch / 2;
+        if (Math.hypot(wx - px, wy - py) <= rad * 1.15) {
+          b.cells[r][c] = 0;
+          hitCells++;
+          destroyed++;
+          pushDebris(px, py, cw * 0.9, ch * 0.9, wx, wy, power, b.hue);
+        }
+      }
+    }
+    if (hitCells === 0) continue;
+
+    // 是否全塌
+    var any = false;
+    for (var rr = 0; rr < b.rows && !any; rr++)
+      for (var cc = 0; cc < b.cols; cc++) if (b.cells[rr][cc]) { any = true; break; }
+    if (!any) {
+      b.alive = false;
+      pushRing(b.x + b.w / 2, b.y + b.h / 2, Math.max(b.w, b.h) * 0.7, 1.1, '#ffb27a');
+    }
+  }
+  return destroyed;
+}
+
+function pushDebris(x, y, w, h, fromX, fromY, power, hue){
+  if (debris.length > 420) return;
+  var ang = Math.atan2(y - fromY, x - fromX) + rnd(-0.5, 0.5);
+  var sp = rnd(60, 200) * (1 + power * 0.03);
+  debris.push({
+    x: x, y: y, w: w, h: h,
+    vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp - rnd(40, 130),
+    rot: rnd(0, 6.28), vr: rnd(-7, 7),
+    life: rnd(1.6, 3.2), maxLife: 3.2,
+    hue: hue
+  });
+}
+
+function pushFloat(x, y, text, color, size){
+  floats.push({ x: x, y: y, text: text, color: color || '#ffd9a0',
+                size: size || 16, life: 1.1, max: 1.1, vy: -46 });
+}
+
+function pushRing(x, y, r, life, color){
+  rings.push({ x: x, y: y, r: r, life: life, max: life, color: color });
+}
+
+function pushSparks(x, y, n, color){
+  for (var i = 0; i < n; i++) {
+    var a = rnd(0, 6.28), sp = rnd(80, 340);
+    sparks.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp, life: rnd(0.2, 0.6), max: 0.6, color: color });
+  }
+}
+
+// ---------- 出拳 ----------
+function doPunch(wx, wy){
+  var rad = radius();
+  var before = state.punches;
+  state.punches++;
+  var destroyed = destroyInCircle(wx, wy, rad, state.n);
+
+  // 视觉
+  pushRing(wx, wy, rad * 1.6, 0.42, '#ffe0b0');
+  pushRing(wx, wy, rad * 0.8, 0.28, '#fff');
+  pushSparks(wx, wy, clamp(10 + state.n, 10, 46), '#ffcf8a');
+  state.shake = clamp(6 + state.n * 0.8, 6, 26);
+  state.flash = 0.22;
+  boom(state.n);
+
+  if (destroyed > 0) {
+    pushFloat(wx, wy - rad * 0.6, '+' + destroyed, '#ffe0b0', 18 + Math.min(14, state.n * 0.4));
+    state.combo++;
+    state.comboTimer = 2.4;
+    state.score += destroyed;
+    // 命中成功 → 指数 +1
+    var tierBefore = tierName(state.n);
+    state.n++;
+    var tierAfter = tierName(state.n);
+    if (tierAfter !== tierBefore) {
+      pushFloat(state.camX + (W / worldScale()) * 0.5, (H * 0.3) / worldScale(), tierAfter, '#7be0a8', 34);
+      state.flash = 0.5;
+      blip(520, 0.3, 'triangle', 0.08, 1400);
+    }
+    if (state.combo > 0 && state.combo % 5 === 0) blip(880, 0.12, 'triangle', 0.06, 1320);
+    blip(180 + state.n * 6, 0.09, 'sawtooth', 0.05, 60);
+  } else {
+    state.combo = 0;
+    blip(120, 0.08, 'square', 0.04, 70);
+  }
+  updateHUD();
+}
+
+// ---------- 输入 ----------
+function pointerPos(e){
+  var r = cv.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+var down = false;
+function onDown(e){
+  e.preventDefault();
+  audio();
+  var p = pointerPos(e);
+  down = true;
+  state.charging = true;
+  state.charge = 0;
+  state.aimX = p.x; state.aimY = p.y;
+  document.getElementById('hint').style.opacity = '0';
+}
+function onMove(e){
+  if (!down) return;
+  e.preventDefault();
+  var p = pointerPos(e);
+  state.aimX = p.x; state.aimY = p.y;
+}
+function onUp(e){
+  if (!down) return;
+  e.preventDefault();
+  down = false;
+  state.charging = false;
+  // 屏幕坐标 → 世界坐标
+  var s = worldScale();
+  var wx = state.camX + state.aimX / s;
+  var wy = (state.aimY - groundY()) / s;
+  doPunch(wx, wy);
+  state.charge = 0;
+}
+cv.addEventListener('pointerdown', onDown, { passive: false });
+cv.addEventListener('pointermove', onMove, { passive: false });
+addEventListener('pointerup', onUp, { passive: false });
+addEventListener('pointercancel', function(){ down = false; state.charging = false; });
+addEventListener('contextmenu', function(e){ e.preventDefault(); });
+addEventListener('keydown', function(e){
+  if (e.code === 'Space') { e.preventDefault(); if (!down) { down = true; state.charging = true; state.charge = 0; state.aimX = W * 0.62; state.aimY = H * 0.45; } }
+});
+addEventListener('keyup', function(e){ if (e.code === 'Space') onUp({ preventDefault: function(){} }); });
+
+// ---------- 绘制 ----------
+function drawBackground(){
+  var g = ctx.createLinearGradient(0, 0, 0, H);
+  var t = clamp(state.n / 60, 0, 1);
+  var c0 = 'hsl(' + Math.round(250 - t * 190) + ',' + Math.round(30 + t * 22) + '%,' + Math.round(4 + t * 7) + '%)';
+  var c1 = 'hsl(' + Math.round(265 - t * 200) + ',' + Math.round(34 + t * 26) + '%,' + Math.round(8 + t * 11) + '%)';
+  var c2 = 'hsl(' + Math.round(280 - t * 210) + ',' + Math.round(36 + t * 30) + '%,' + Math.round(12 + t * 16) + '%)';
+  g.addColorStop(0, c0);
+  g.addColorStop(0.55, c1);
+  g.addColorStop(1, c2);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  // 远景星点
+  var s = worldScale();
+  ctx.save();
+  for (var i = 0; i < 60; i++) {
+    var sx = ((i * 137.5) % (W * 1.4)) - (state.camX * 0.06 * s) % (W * 1.4);
+    var sy = (i * 83.7) % (H * 0.6);
+    ctx.globalAlpha = 0.06 + ((i * 13) % 10) / 90;
+    ctx.fillStyle = '#9fd0ff';
+    ctx.fillRect(sx < 0 ? sx + W * 1.4 : sx, sy, 1.6, 1.6);
+  }
+  ctx.restore();
+}
+
+function drawGround(){
+  var s = worldScale();
+  var gy = groundY() + GROUND * s;
+  ctx.fillStyle = '#171221';
+  ctx.fillRect(0, gy, W, H - gy);
+  ctx.strokeStyle = 'rgba(255,122,61,.22)';
+  ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke();
+}
+
+function drawBuildings(){
+  var s = worldScale();
+  var gy = groundY() + GROUND * s;
+  for (var i = 0; i < buildings.length; i++) {
+    var b = buildings[i];
+    if (!b.alive) continue;
+    var bx = (b.x - state.camX) * s;
+    var by = groundY() + b.y * s;
+    var bw = b.w * s, bh = b.h * s;
+    if (bx > W + 50 || bx + bw < -50) continue;
+
+    var cw = bw / b.cols, ch = bh / b.rows;
+    for (var r = 0; r < b.rows; r++) {
+      for (var c = 0; c < b.cols; c++) {
+        if (!b.cells[r][c]) continue;
+        var x = bx + c * cw, y = by + r * ch;
+        var lum = 18 + ((r * 7 + c * 13 + b.hue) % 16);
+        ctx.fillStyle = 'hsl(' + b.hue + ',34%,' + lum + '%)';
+        ctx.fillRect(x, y, Math.ceil(cw), Math.ceil(ch));
+        // 窗光
+        if ((r + c) % 5 === 0) {
+          ctx.fillStyle = 'rgba(255,180,110,.35)';
+          ctx.fillRect(x + cw * 0.22, y + ch * 0.22, cw * 0.4, ch * 0.34);
+        }
+      }
+    }
+    ctx.strokeStyle = 'rgba(255,140,80,.18)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, bw, bh);
+  }
+}
+
+function drawDebris(dt){
+  for (var i = debris.length - 1; i >= 0; i--) {
+    var d = debris[i];
+    d.vy += 900 * dt;
+    d.x += d.vx * dt;
+    d.y += d.vy * dt;
+    d.rot += d.vr * dt;
+    d.life -= dt;
+    if (d.life <= 0) { debris.splice(i, 1); continue; }
+
+    var s = worldScale();
+    var sx = (d.x - state.camX) * s;
+    var sy = groundY() + d.y * s;
+    if (sx < -60 || sx > W + 60) continue;
+
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(d.rot);
+    var a = clamp(d.life / d.maxLife, 0, 1);
+    ctx.globalAlpha = a;
+    ctx.fillStyle = 'hsl(' + d.hue + ',30%,' + (22 + a * 20) + '%)';
+    var w = d.w * s, h = d.h * s;
+    ctx.fillRect(-w / 2, -h / 2, Math.max(1, w), Math.max(1, h));
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawFloats(dt){
+  var s = worldScale();
+  for (var i = floats.length - 1; i >= 0; i--) {
+    var f = floats[i];
+    f.life -= dt;
+    f.y += f.vy * dt;
+    f.vy *= 0.94;
+    if (f.life <= 0) { floats.splice(i, 1); continue; }
+    var sx = (f.x - state.camX) * s;
+    var sy = groundY() + f.y * s;
+    var a = clamp(f.life / f.max, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = f.color;
+    ctx.font = '700 ' + Math.round(f.size * clamp(s * 2.2, 0.75, 1.6)) + 'px -apple-system,system-ui,sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(f.text, sx, sy);
+    ctx.restore();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawRings(dt){
+  for (var i = rings.length - 1; i >= 0; i--) {
+    var r = rings[i];
+    r.life -= dt;
+    if (r.life <= 0) { rings.splice(i, 1); continue; }
+    var t = 1 - r.life / r.max;
+    var s = worldScale();
+    var sx = (r.x - state.camX) * s, sy = groundY() + r.y * s;
+    var rad = r.r * s * (0.35 + t * 1.15);
+    ctx.globalAlpha = (1 - t) * 0.75;
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = clamp(4 * (1 - t) * s * 3, 0.6, 7);
+    ctx.beginPath(); ctx.arc(sx, sy, rad, 0, 6.2832); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawSparks(dt){
+  for (var i = sparks.length - 1; i >= 0; i--) {
+    var p = sparks[i];
+    p.vy += 300 * dt;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.life -= dt;
+    if (p.life <= 0) { sparks.splice(i, 1); continue; }
+    var s = worldScale();
+    var sx = (p.x - state.camX) * s, sy = groundY() + p.y * s;
+    ctx.globalAlpha = clamp(p.life / p.max, 0, 1);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(sx, sy, 2.4, 2.4);
+  }
+  ctx.globalAlpha = 1;
+}
+
+// 拳头：固定在左下，蓄力时向后拉
+function drawFist(){
+  var baseX = W * 0.16;
+  var baseY = groundY() - 46;
+  var pull = state.charging ? state.charge * 60 : 0;
+  var x = baseX - pull + state.shakeX;
+  var y = baseY + state.shakeY;
+
+  var size = clamp(26 + state.n * 1.6, 26, 64);
+  var sx = 1 + (state.charging ? state.charge * 0.18 : 0);
+
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(sx, sx);
+
+  // 光晕
+  var glow = ctx.createRadialGradient(0, 0, size * 0.2, 0, 0, size * 1.9);
+  glow.addColorStop(0, 'rgba(255,140,70,.42)');
+  glow.addColorStop(1, 'rgba(255,140,70,0)');
+  ctx.fillStyle = glow;
+  ctx.beginPath(); ctx.arc(0, 0, size * 1.9, 0, 6.2832); ctx.fill();
+
+  // 拳头本体
+  ctx.fillStyle = '#f0c6a8';
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(-size * 0.62, -size * 0.52, size * 1.28, size * 1.04, size * 0.3);
+  else ctx.rect(-size * 0.62, -size * 0.52, size * 1.28, size * 1.04);
+  ctx.fill();
+
+  // 指节
+  ctx.fillStyle = '#e0a98c';
+  for (var i = 0; i < 4; i++) {
+    var kx = -size * 0.44 + i * size * 0.29;
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(kx, -size * 0.52, size * 0.22, size * 0.3, size * 0.1);
+    else ctx.rect(kx, -size * 0.52, size * 0.22, size * 0.3);
+    ctx.fill();
+  }
+  // 腕带
+  ctx.fillStyle = '#ff7a3d';
+  ctx.fillRect(-size * 0.66, size * 0.3, size * 1.36, size * 0.18);
+
+  ctx.restore();
+}
+
+function drawAim(){
+  if (!state.charging) return;
+  var s = worldScale();
+  var rad = radius() * s;
+  var x = state.aimX, y = state.aimY;
+  ctx.save();
+  ctx.globalAlpha = 0.55 + Math.sin(performance.now() / 120) * 0.12;
+  ctx.strokeStyle = '#ffd9a0';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([7, 7]);
+  ctx.beginPath(); ctx.arc(x, y, rad, 0, 6.2832); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  ctx.moveTo(x - 10, y); ctx.lineTo(x + 10, y);
+  ctx.moveTo(x, y - 10); ctx.lineTo(x, y + 10);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ---------- HUD ----------
+var elPow = document.getElementById('pow');
+var elTier = document.getElementById('tier');
+var elCombo = document.getElementById('combo');
+var elPunches = document.getElementById('punches');
+var elScore = document.getElementById('score');
+var elCharge = document.querySelector('#charge i');
+
+function powText(n){
+  if (n < 10) return '×' + Math.round(Math.pow(2, n));
+  if (n < 20) return '×' + (Math.pow(2, n) / 1000).toFixed(1) + 'k';
+  if (n < 30) return '×' + (Math.pow(2, n) / 1e6).toFixed(1) + 'M';
+  if (n < 40) return '×' + (Math.pow(2, n) / 1e9).toFixed(1) + 'B';
+  if (n < 50) return '×' + (Math.pow(2, n) / 1e12).toFixed(1) + 'T';
+  return '×2^' + n;
+}
+function tierName(n){
+  if (n < 7) return '街头';
+  if (n < 14) return '街区';
+  if (n < 21) return '都市';
+  if (n < 28) return '巨城';
+  if (n < 36) return '大陆';
+  if (n < 46) return '行星';
+  if (n < 60) return '恒星';
+  return '星系';
+}
+function updateHUD(){
+  elPow.textContent = powText(state.n);
+  elTier.textContent = tierName(state.n);
+  elPunches.textContent = state.punches;
+  elScore.textContent = state.score;
+}
+
+// ---------- 主循环 ----------
+var last = performance.now();
+function frame(now){
+  var dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+
+  // 蓄力
+  if (state.charging) {
+    state.charge = Math.min(1, state.charge + dt / 0.62);
+  }
+  elCharge.style.width = (state.charge * 100).toFixed(0) + '%';
+
+  // 缩放
+  var targetScale = worldScale();
+  state.scale = lerp(state.scale, targetScale, 1 - Math.exp(-6 * dt));
+
+  // 相机跟随：让拳头附近保持在左侧
+  var camTarget = state.camX;
+  if (state.n > 8) camTarget = state.camX + 8 * dt;
+
+  // 震动
+  state.shake *= Math.exp(-6 * dt);
+  state.shakeX = rnd(-1, 1) * state.shake;
+  state.shakeY = rnd(-1, 1) * state.shake;
+
+  // 连击计时
+  if (state.comboTimer > 0) {
+    state.comboTimer -= dt;
+    if (state.comboTimer <= 0) { state.combo = 0; }
+  }
+  elCombo.textContent = state.combo >= 2 ? ('连击 ×' + state.combo) : '';
+
+  ensureWorld();
+
+  // 绘制
+  ctx.save();
+  drawBackground();
+  ctx.translate(state.shakeX, state.shakeY);
+  drawGround();
+  drawBuildings();
+  drawDebris(dt);
+  drawSparks(dt);
+  drawRings(dt);
+  drawFloats(dt);
+  ctx.restore();
+  drawAim();
+  drawFist();
+
+  // 闪白
+  if (state.flash > 0) {
+    ctx.fillStyle = 'rgba(255,225,190,' + (state.flash * 0.55) + ')';
+    ctx.fillRect(0, 0, W, H);
+    state.flash -= dt * 2.4;
+  }
+
+  requestAnimationFrame(frame);
+}
+
+resetWorld();
+updateHUD();
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>
